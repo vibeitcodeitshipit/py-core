@@ -1,0 +1,9 @@
+node_modules/
+dist/
+public/pyodide/
+.env
+.env.*
+*.log
+.DS_Store
+*-save.json
+py-core-save*.json
