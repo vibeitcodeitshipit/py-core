@@ -121,7 +121,7 @@ export function describeCombatEvent(e: CombatEvent, enemyName: string): Line {
       return {
         severity: 'muted',
         text: `Charge ${e.weaponCharge}% · Shield ${e.shield} · Dodge ${e.evasion}%`,
-        sub: e.newlyPoweredRooms.length ? [{ text: `Powered up: ${e.newlyPoweredRooms.join(', ')}`, tone: 'aura' }] : undefined,
+        sub: e.newlyPoweredRooms.length ? [{ text: `Powered up: ${e.newlyPoweredRooms.map((r) => ROOM_NAME[r]).join(', ')}`, tone: 'aura' }] : undefined,
       };
     case 'ACTION_EXECUTED': {
       const note = e.note ? [{ text: e.note, tone: 'warn' as const }] : undefined;

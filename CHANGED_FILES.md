@@ -1211,7 +1211,10 @@ export const useGameStore = create<GameState>()(
         }
       },
 
-      leaveCombat: () =>
+      leaveCombat: () => {
+        // A finished fight that somehow wasn't paid out yet gets settled before it is cleared.
+        const pre = get();
+        if (pre.combat && !pre.combatSettled && (pre.combat.status === 'victory' || pre.combat.status === 'emergency_warp')) pre.settleCombat();
         set((s) => {
           const c = s.combat;
           // Breaking off mid-fight keeps the damage taken so far (but never below 1 hull).
@@ -1223,7 +1226,9 @@ export const useGameStore = create<GameState>()(
             type: 'COMBAT_ENDED',
             tick: c.tick,
             outcome: 'retreat',
-            reason: keepDamage ? `Broke off. Hull ${Math.max(1, c.player.hull)}/${c.player.maxHull} kept.` : 'Broke off before the first tick.',
+            reason: keepDamage
+              ? `Broke off. Hull ${Math.max(1, Math.min(s.ship.maxHull, c.player.hull))}/${s.ship.maxHull} kept.`
+              : 'Broke off before the first tick.',
           };
           return {
             combat: null,
@@ -1232,7 +1237,8 @@ export const useGameStore = create<GameState>()(
             combatLogEvents: [...s.combatLogEvents, event].slice(-MAX_COMBAT_EVENTS),
             cutawayEffects: [{ id: newId(), tick: c.tick, event, createdAt: nowMs() }],
           };
-        }),
+        });
+      },
 
       setOpsCode: (opsCode) => set({ opsCode }),
 
@@ -1589,7 +1595,7 @@ export function describeCombatEvent(e: CombatEvent, enemyName: string): Line {
       return {
         severity: 'muted',
         text: `Charge ${e.weaponCharge}% · Shield ${e.shield} · Dodge ${e.evasion}%`,
-        sub: e.newlyPoweredRooms.length ? [{ text: `Powered up: ${e.newlyPoweredRooms.join(', ')}`, tone: 'aura' }] : undefined,
+        sub: e.newlyPoweredRooms.length ? [{ text: `Powered up: ${e.newlyPoweredRooms.map((r) => ROOM_NAME[r]).join(', ')}`, tone: 'aura' }] : undefined,
       };
     case 'ACTION_EXECUTED': {
       const note = e.note ? [{ text: e.note, tone: 'warn' as const }] : undefined;
@@ -1833,7 +1839,9 @@ export default function TacticalCombatPanel() {
   }, [fighting]);
 
   const apply = async () => {
-    if (auto) return;
+    // Also covers the Ctrl/Cmd+Enter shortcut, which bypasses the disabled button.
+    if (auto || busyRef.current) return;
+    busyRef.current = true;
     const enc = encounter;
     const preview = combat ?? createCombat(enc, ship, owned);
     setBusy(true);
@@ -1844,11 +1852,13 @@ export default function TacticalCombatPanel() {
         applyCombatCode();
         playSuccess();
         // Clearing a code error lets the next Step retry with the new code.
-        if (combat?.codeError) setCombat({ ...combat, codeError: null });
+        const live = useGameStore.getState().combat;
+        if (live?.codeError) setCombat({ ...live, codeError: null });
       } else playError();
     } catch (err) {
       setApplyMsg({ ok: false, lines: [String(err instanceof Error ? err.message : err)] });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

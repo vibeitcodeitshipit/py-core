@@ -115,7 +115,9 @@ export default function TacticalCombatPanel() {
   }, [fighting]);
 
   const apply = async () => {
-    if (auto) return;
+    // Also covers the Ctrl/Cmd+Enter shortcut, which bypasses the disabled button.
+    if (auto || busyRef.current) return;
+    busyRef.current = true;
     const enc = encounter;
     const preview = combat ?? createCombat(enc, ship, owned);
     setBusy(true);
@@ -126,11 +128,13 @@ export default function TacticalCombatPanel() {
         applyCombatCode();
         playSuccess();
         // Clearing a code error lets the next Step retry with the new code.
-        if (combat?.codeError) setCombat({ ...combat, codeError: null });
+        const live = useGameStore.getState().combat;
+        if (live?.codeError) setCombat({ ...live, codeError: null });
       } else playError();
     } catch (err) {
       setApplyMsg({ ok: false, lines: [String(err instanceof Error ? err.message : err)] });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
