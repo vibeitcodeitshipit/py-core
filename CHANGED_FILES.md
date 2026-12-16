@@ -1698,7 +1698,7 @@ function CombatLog() {
           const line = describeCombatEvent(e, enemyName);
           if (line.severity === 'divider') {
             return (
-              <div key={i} className="flex items-center gap-2 pt-1.5 text-[10px] uppercase tracking-widest text-slate-500" title={`seed ${combat?.seed ?? ''}`}>
+              <div key={i} className="flex items-center gap-2 pt-1.5 text-[10px] uppercase tracking-widest text-slate-500" title={e.type === 'TICK_STARTED' ? `seed ${e.seed}` : undefined}>
                 <span className="rounded bg-hull-700 px-1 text-slate-300">[T{pad2(e.tick)}]</span>
                 <span className="h-px flex-1 bg-hull-600/70" />
               </div>
@@ -1773,6 +1773,8 @@ export default function TacticalCombatPanel() {
   const busyRef = useRef(false);
   const autoRef = useRef(auto);
   autoRef.current = auto;
+  /** Bumped by Pause, so an Auto-Tick started before a Pause is dropped even if Auto was turned back on. */
+  const autoRun = useRef(0);
 
   const encounter = getEncounter(combat?.encounterId ?? selected) ?? ENCOUNTERS[0];
   const fighting = Boolean(combat && (combat.status === 'ready' || combat.status === 'active'));
@@ -1787,6 +1789,7 @@ export default function TacticalCombatPanel() {
     const enc = getEncounter(c.encounterId);
     if (!enc) return;
     busyRef.current = true;
+    const run = autoRun.current;
     setBusy(true);
     try {
       const result = await stepCombatTick(c, createPythonCombatRunner(s.combatCode));
@@ -1794,7 +1797,7 @@ export default function TacticalCombatPanel() {
       const live = useGameStore.getState();
       if (live.combat !== c) return;
       // Paused while this Auto-Tick's Python was running: drop the result so Pause really stops the fight.
-      if (mode === 'auto' && !autoRef.current) return;
+      if (mode === 'auto' && (!autoRef.current || autoRun.current !== run)) return;
       applyTickResult(result, mode);
       const next = result.nextState;
       if (result.status === 'paused' && next.codeError) {
@@ -1837,6 +1840,7 @@ export default function TacticalCombatPanel() {
 
   const pause = () => {
     autoRef.current = false; // takes effect before the next render, for a tick still in flight
+    autoRun.current += 1;
     setAuto(false);
     clearCutawayEffects();
   };

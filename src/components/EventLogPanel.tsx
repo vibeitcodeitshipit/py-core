@@ -216,7 +216,7 @@ function CombatLog() {
           const line = describeCombatEvent(e, enemyName);
           if (line.severity === 'divider') {
             return (
-              <div key={i} className="flex items-center gap-2 pt-1.5 text-[10px] uppercase tracking-widest text-slate-500" title={`seed ${combat?.seed ?? ''}`}>
+              <div key={i} className="flex items-center gap-2 pt-1.5 text-[10px] uppercase tracking-widest text-slate-500" title={e.type === 'TICK_STARTED' ? `seed ${e.seed}` : undefined}>
                 <span className="rounded bg-hull-700 px-1 text-slate-300">[T{pad2(e.tick)}]</span>
                 <span className="h-px flex-1 bg-hull-600/70" />
               </div>
