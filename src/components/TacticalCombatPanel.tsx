@@ -61,7 +61,9 @@ export default function TacticalCombatPanel() {
       // Ignore the result if the fight was abandoned (or Paused out of Auto) while Python was running.
       const live = useGameStore.getState();
       if (live.combat !== c) return;
-      applyTickResult(result, mode === 'auto' && autoRef.current ? 'auto' : 'step');
+      // Paused while this Auto-Tick's Python was running: drop the result so Pause really stops the fight.
+      if (mode === 'auto' && !autoRef.current) return;
+      applyTickResult(result, mode);
       const next = result.nextState;
       if (result.status === 'paused' && next.codeError) {
         setAuto(false);
@@ -102,6 +104,7 @@ export default function TacticalCombatPanel() {
   }, [auto, step]);
 
   const pause = () => {
+    autoRef.current = false; // takes effect before the next render, for a tick still in flight
     setAuto(false);
     clearCutawayEffects();
   };
