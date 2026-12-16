@@ -6,6 +6,7 @@ import { getUpgrade, missingRequirements } from '../data/upgrades';
 import { getEncounter } from '../data/encounters';
 import { COMBAT_STARTER_CODE, createCombat } from '../engine/combatSim';
 import { OPS_STARTER_CODE, STATION_FEE } from '../engine/sectorOps';
+import { effectOffset, EFFECT_TIMING, VISUAL_EVENT_TYPES, type CombatEvent, type CutawayEffect, type TickResult } from '../types/combat';
 import type {
   CombatRecord,
   CombatState,
@@ -41,6 +42,13 @@ export const INITIAL_SHIP: ShipState = {
 export const INITIAL_PILOT: PilotState = { isk: 100, xp: 0 };
 
 const MAX_LOG = 150;
+/** Combat log entries kept for the current fight. */
+const MAX_COMBAT_EVENTS = 2000;
+
+/** Auto-Tick paces effects after the previous sequence; Step Tick plays them right away. */
+export type TickMode = 'auto' | 'step';
+
+const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 export type LeftTab = 'mission' | 'shipyard';
 export type MainView = 'bridge' | 'ops' | 'combat';
@@ -89,6 +97,10 @@ interface GameState extends PersistedState {
   combat: CombatState | null;
   /** True once the current fight's outcome has been paid out / written back. */
   combatSettled: boolean;
+  /** Every event of the current fight, in order (not saved). */
+  combatLogEvents: CombatEvent[];
+  /** One-shot cutaway animations waiting to play or playing (not saved). */
+  cutawayEffects: CutawayEffect[];
 
   setView: (view: MainView) => void;
   setCombatDraft: (code: string) => void;
@@ -96,6 +108,10 @@ interface GameState extends PersistedState {
   resetCombatCode: () => void;
   startCombat: (encounterId: string) => void;
   setCombat: (state: CombatState) => void;
+  /** Takes one stepCombatTick result: stores the next state, logs the events, queues the visual ones. */
+  applyTickResult: (result: TickResult, mode: TickMode) => void;
+  /** Drops queued and playing cutaway effects (Pause, Break off, fight reset). */
+  clearCutawayEffects: () => void;
   /** Pays rewards or performs the emergency warp. Safe to call more than once. */
   settleCombat: () => void;
   leaveCombat: () => void;
@@ -170,6 +186,8 @@ export const useGameStore = create<GameState>()(
       running: false,
       combat: null,
       combatSettled: false,
+      combatLogEvents: [],
+      cutawayEffects: [],
 
       setView: (view) => set({ view }),
       setCombatDraft: (combatDraft) => set({ combatDraft }),
@@ -180,15 +198,35 @@ export const useGameStore = create<GameState>()(
         const enc = getEncounter(encounterId);
         if (!enc) return;
         const { ship, ownedUpgrades } = get();
-        set({ combat: createCombat(enc, ship, ownedUpgrades), combatSettled: false });
+        set({ combat: createCombat(enc, ship, ownedUpgrades), combatSettled: false, combatLogEvents: [], cutawayEffects: [] });
       },
 
       setCombat: (combat) => set({ combat }),
 
+      applyTickResult: (result, mode) =>
+        set((s) => {
+          const now = nowMs();
+          const recent = s.cutawayEffects.filter((e) => e.createdAt > now - EFFECT_TIMING.keepFor);
+          // Step: start now and drop anything still waiting. Auto: start after the last queued effect.
+          const kept = mode === 'step' ? recent.filter((e) => e.createdAt <= now) : recent;
+          const lastQueued = kept.reduce((m, e) => Math.max(m, e.createdAt), -Infinity);
+          const base = mode === 'auto' ? Math.max(now, lastQueued + EFFECT_TIMING.chainGap) : now;
+          const added: CutawayEffect[] = result.events
+            .filter((e) => VISUAL_EVENT_TYPES.has(e.type))
+            .map((event, i) => ({ id: `${newId()}-${i}`, tick: event.tick, event, createdAt: base + effectOffset(event) }));
+          return {
+            combat: result.nextState,
+            combatLogEvents: [...s.combatLogEvents, ...result.events].slice(-MAX_COMBAT_EVENTS),
+            cutawayEffects: [...kept, ...added],
+          };
+        }),
+
+      clearCutawayEffects: () => set({ cutawayEffects: [] }),
+
       settleCombat: () => {
         const s = get();
         const c = s.combat;
-        if (!c || s.combatSettled || (c.status !== 'victory' && c.status !== 'retreat')) return;
+        if (!c || s.combatSettled || (c.status !== 'victory' && c.status !== 'emergency_warp')) return;
         const enc = getEncounter(c.encounterId);
         if (!enc) return;
         if (c.status === 'victory') {
@@ -218,10 +256,21 @@ export const useGameStore = create<GameState>()(
           const c = s.combat;
           // Breaking off mid-fight keeps the damage taken so far (but never below 1 hull).
           const keepDamage = c && !s.combatSettled && c.status === 'active';
+          const breakingOff = c && !s.combatSettled && (c.status === 'active' || c.status === 'ready');
+          if (!breakingOff) return { combat: null, combatSettled: false, cutawayEffects: [] };
+          // Break off: clear pending effects, then log the retreat and play the warp-out.
+          const event: CombatEvent = {
+            type: 'COMBAT_ENDED',
+            tick: c.tick,
+            outcome: 'retreat',
+            reason: keepDamage ? `Broke off. Hull ${Math.max(1, c.player.hull)}/${c.player.maxHull} kept.` : 'Broke off before the first tick.',
+          };
           return {
             combat: null,
             combatSettled: false,
             ship: keepDamage ? { ...s.ship, hull: Math.max(1, Math.min(s.ship.maxHull, c.player.hull)) } : s.ship,
+            combatLogEvents: [...s.combatLogEvents, event].slice(-MAX_COMBAT_EVENTS),
+            cutawayEffects: [{ id: newId(), tick: c.tick, event, createdAt: nowMs() }],
           };
         }),
 
@@ -399,6 +448,8 @@ export const useGameStore = create<GameState>()(
           opsRecord: { miningRuns: 0, salvageRuns: 0, iskEarned: 0 },
           combat: null,
           combatSettled: false,
+          combatLogEvents: [],
+          cutawayEffects: [],
           successPulse: 0,
           upgradePulse: 0,
           lastResult: null,

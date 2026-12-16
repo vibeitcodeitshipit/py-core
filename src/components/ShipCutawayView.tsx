@@ -1,9 +1,11 @@
 // 2.5D cutaway of the player's ship (left) and the enemy (right), drawn on a canvas.
-// The deck is projected obliquely and extruded for depth; rooms light up from live combat state,
-// and each tick report plays bolts, shield ripples, sparks, evasive drift and engine flares.
+// The deck is projected obliquely and extruded for depth. Continuous gauges (core glow, power pips, shield
+// bubble, turret charge, hull integrity) come from combat state; one-shot animations (bolts, ripples, sparks,
+// newly powered rooms, evasive drift, explosion, warp) play strictly from the store's cutawayEffects queue.
 
 import { useEffect, useRef, useState } from 'react';
-import type { CombatState, EncounterDef, OpsAnimation, PowerAllocation, ShipRoom, TickReport } from '../types/game';
+import { EFFECT_TIMING, type CombatEvent, type CutawayEffect, type RoomId } from '../types/combat';
+import type { CombatState, EncounterDef, OpsAnimation, PowerAllocation, ShipRoom } from '../types/game';
 
 const W = 960;
 const H = 400;
@@ -33,7 +35,11 @@ export interface CutawayProps {
   shipName: string;
   /** A Sector Ops run to animate (mining beams or a salvage scan) when no fight is running. */
   opsRun?: OpsAnimation | null;
+  /** One-shot combat animations from the store (createdAt may be in the future when paced). */
+  effects?: CutawayEffect[];
 }
+
+const EMPTY_FX: CutawayEffect[] = [];
 
 // ── Geometry (deck coordinates; x = length toward the nose, y = beam) ──
 const PLAYER_HULL: Pt[] = [
@@ -41,7 +47,7 @@ const PLAYER_HULL: Pt[] = [
 ];
 const PLAYER_ROOMS: Record<ShipRoom, { rect: [number, number, number, number]; label: string }> = {
   helm: { rect: [16, 36, 70, 84], label: 'HELM' },
-  cargo: { rect: [78, 16, 142, 56], label: 'CARGO' },
+  hull: { rect: [78, 16, 142, 56], label: 'CARGO/HULL' },
   reactor: { rect: [78, 64, 142, 104], label: 'REACTOR' },
   shields: { rect: [150, 22, 208, 98], label: 'SHIELDS' },
   weapons: { rect: [216, 40, 268, 80], label: 'WEAPONS' },
@@ -95,7 +101,6 @@ function makeStars(): Star[] {
 }
 
 interface Spark { x: number; y: number; vx: number; vy: number; born: number; life: number; color: string }
-interface Fx { report: TickReport; start: number }
 
 // Asteroid belt and derelict positions (screen coordinates) for Sector Ops.
 const ASTEROIDS: { at: Pt; r: number; seed: number }[] = [
@@ -105,37 +110,40 @@ const ASTEROIDS: { at: Pt; r: number; seed: number }[] = [
 ];
 const DERELICT_ORIGIN: Pt = [556, 150];
 
-export default function ShipCutawayView({ combat, encounter, idleShip, shipName, opsRun = null }: CutawayProps) {
+// One-shot effect durations (ms from the effect's createdAt).
+const FX = {
+  bolt: 700,
+  muzzle: 120,
+  fizzle: 300,
+  ripple: 320,
+  shake: 300,
+  roomHit: 1100,
+  powered: 900,
+  reactorPulse: 500,
+  shieldBoost: 900,
+  evade: 1300,
+  explosion: 1200,
+  warp: 1200,
+  warpReturn: 600,
+} as const;
+
+/** Effect with its elapsed time this frame (negative = still queued). */
+interface LiveFx { fx: CutawayEffect; el: number }
+
+/** Enemy hull zone (index into ENEMY_ROOMS) for each room id, so hits land somewhere consistent. */
+const ENEMY_ZONE: Record<RoomId, number> = { helm: 0, shields: 1, reactor: 2, weapons: 3, hull: 2 };
+
+export default function ShipCutawayView({ combat, encounter, idleShip, shipName, opsRun = null, effects = EMPTY_FX }: CutawayProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const stars = useRef<Star[]>(makeStars());
   const sparks = useRef<Spark[]>([]);
-  const fx = useRef<Fx | null>(null);
-  const lastTick = useRef<number>(-1);
-  const endAt = useRef<{ status: string; start: number } | null>(null);
   const roomPolys = useRef<{ room: ShipRoom; poly: Pt[] }[]>([]);
-  const props = useRef({ combat, encounter, idleShip, shipName, opsRun });
-  props.current = { combat, encounter, idleShip, shipName, opsRun };
+  const props = useRef({ combat, encounter, idleShip, shipName, opsRun, effects });
+  props.current = { combat, encounter, idleShip, shipName, opsRun, effects };
   const [hover, setHover] = useState<{ room: ShipRoom; x: number; y: number } | null>(null);
   const hoverRef = useRef(hover);
   hoverRef.current = hover;
-
-  // Queue animations when a new tick report arrives.
-  useEffect(() => {
-    const rep = combat?.reports[combat.reports.length - 1];
-    if (!combat || !rep) {
-      lastTick.current = combat ? combat.tick : -1;
-      if (!combat || combat.status === 'ready') endAt.current = null;
-      return;
-    }
-    if (rep.tick !== lastTick.current) {
-      lastTick.current = rep.tick;
-      fx.current = { report: rep, start: performance.now() };
-    }
-    if ((combat.status === 'victory' || combat.status === 'retreat') && endAt.current?.status !== combat.status) {
-      endAt.current = { status: combat.status, start: performance.now() + 1100 };
-    }
-  }, [combat]);
 
   // Render loop.
   useEffect(() => {
@@ -158,19 +166,38 @@ export default function ShipCutawayView({ combat, encounter, idleShip, shipName,
     const ro = new ResizeObserver(resize);
     if (wrapRef.current) ro.observe(wrapRef.current);
 
+    let reducedNow = false;
     const spawnSparks = (x: number, y: number, color: string, n: number, now: number) => {
-      for (let i = 0; i < n; i++) {
+      const count = reducedNow ? Math.ceil(n / 4) : n;
+      const speed = reducedNow ? 0.3 : 1;
+      for (let i = 0; i < count; i++) {
         const a = Math.random() * Math.PI * 2;
-        const v = 40 + Math.random() * 140;
+        const v = (40 + Math.random() * 140) * speed;
         sparks.current.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, born: now, life: 350 + Math.random() * 400, color });
       }
     };
+    // Effects whose one-time burst already fired (by effect id).
     const fired = new Set<string>();
+    const once = (key: string) => {
+      if (fired.has(key)) return false;
+      fired.add(key);
+      if (fired.size > 400) fired.delete(fired.values().next().value as string);
+      return true;
+    };
 
     const draw = (now: number) => {
-      const { combat: c, encounter: enc, idleShip: idle } = props.current;
-      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      const { combat: c, encounter: enc, idleShip: idle, effects: queue } = props.current;
+      const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+      reducedNow = reduced;
       const t = now / 1000;
+
+      // Effects in play this frame. `within` = started and not older than `dur`.
+      const live: LiveFx[] = queue.map((fx) => ({ fx, el: now - fx.createdAt }));
+      const within = (dur: number, pred: (e: CombatEvent) => boolean) => live.filter((l) => l.el >= 0 && l.el <= dur && pred(l.fx.event));
+      const first = (dur: number, pred: (e: CombatEvent) => boolean): LiveFx | null => within(dur, pred)[0] ?? null;
+      const sameTick = (tick: number, pred: (e: CombatEvent) => boolean) => live.find((l) => l.fx.tick === tick && pred(l.fx.event))?.fx.event ?? null;
+      const endFx = (outcomes: string[]) =>
+        live.find((l) => (l.fx.event.type === 'COMBAT_ENDED' && outcomes.includes(l.fx.event.outcome)) || (outcomes.includes('emergency_warp') && l.fx.event.type === 'EMERGENCY_WARP')) ?? null;
 
       // Space background with parallax stars and drifting nebula.
       const bg = ctx.createLinearGradient(0, 0, 0, H);
@@ -185,39 +212,52 @@ export default function ShipCutawayView({ combat, encounter, idleShip, shipName,
         ctx.fillStyle = g;
         ctx.fillRect(0, 0, W, H);
       };
-      neb(260 + Math.sin(t * 0.05) * 30, 90, 260, 'rgba(34,211,238,0.07)');
-      neb(760 + Math.cos(t * 0.04) * 30, 320, 280, 'rgba(168,85,247,0.08)');
+      neb(260 + (reduced ? 0 : Math.sin(t * 0.05) * 30), 90, 260, 'rgba(34,211,238,0.07)');
+      neb(760 + (reduced ? 0 : Math.cos(t * 0.04) * 30), 320, 280, 'rgba(168,85,247,0.08)');
       neb(520, 40, 200, 'rgba(245,158,11,0.04)');
       for (const s of stars.current) {
         const x = (((s.x - (reduced ? 0 : t * s.speed)) % W) + W) % W;
-        ctx.globalAlpha = s.a * (0.75 + 0.25 * Math.sin(t * 2 + s.x));
+        ctx.globalAlpha = s.a * (reduced ? 0.9 : 0.75 + 0.25 * Math.sin(t * 2 + s.x));
         ctx.fillStyle = '#dbeafe';
         ctx.fillRect(x, s.y, s.r, s.r);
       }
       ctx.globalAlpha = 1;
 
-      const ship: ViewShip = c
-        ? { ...c.player, power: c.power, dps: c.player.dps }
-        : idle;
-      const rep = fx.current?.report ?? null;
-      const el = fx.current ? now - fx.current.start : 99999;
-      const end = endAt.current;
-      const endT = end ? clamp01((now - end.start) / 1200) : 0;
+      // Continuous gauges come straight from combat state.
+      const ship: ViewShip = c ? { ...c.player, power: c.power, dps: c.player.dps } : idle;
 
-      // Player offsets: idle bob, evasive drift, warp-out on retreat.
+      // ── Player position: idle bob, EVADE drift, warp-out ──
+      const evade = first(FX.evade, (e) => e.type === 'ACTION_EXECUTED' && e.actor === 'player' && e.action === 'EVADE');
+      const warpOut = endFx(['emergency_warp', 'retreat']);
       let pdx = 0;
       let pdy = reduced ? 0 : Math.sin(t * 1.2) * 3;
-      if (rep?.evading && el < 1300) pdy += -Math.sin(clamp01(el / 1300) * Math.PI) * 26;
-      if (end?.status === 'retreat' && now > end.start) pdx = -ease(endT) * 700;
+      let playerAlpha = 1;
+      if (evade && !reduced) pdy += -Math.sin(clamp01(evade.el / FX.evade) * Math.PI) * 26;
+      if (warpOut && warpOut.el >= 0) {
+        const wt = clamp01(warpOut.el / FX.warp);
+        if (reduced) playerAlpha = 1 - wt;
+        else pdx = -ease(wt) * 700;
+        // After a Break off the ship drifts back in (there is no fight left to show).
+        if (warpOut.fx.event.type === 'COMBAT_ENDED' && warpOut.fx.event.outcome === 'retreat' && warpOut.el > FX.warp) {
+          pdx = 0;
+          playerAlpha = clamp01((warpOut.el - FX.warp) / FX.warpReturn);
+        }
+      } else if (c?.status === 'emergency_warp' && !warpOut) {
+        playerAlpha = 0; // warp already played (or effects were cleared): the ship is gone
+      }
       const po: Pt = [PLAYER_ORIGIN[0] + pdx, PLAYER_ORIGIN[1] + pdy];
 
-      const enemyAlive = Boolean(c && enc) && !(end?.status === 'victory' && endT >= 1);
+      // Enemy is drawn until its victory explosion finishes.
+      const victory = endFx(['victory']);
+      let enemyFade = 1;
+      if (c?.status === 'victory') enemyFade = victory ? (victory.el < 0 ? 1 : 1 - clamp01(victory.el / FX.explosion)) : 0;
+      const enemyAlive = Boolean(c && enc) && enemyFade > 0;
       const eo: Pt = [ENEMY_ORIGIN[0], ENEMY_ORIGIN[1] + (reduced ? 0 : Math.sin(t * 1.05 + 1) * 3)];
 
       // ── Player ship ──
+      ctx.globalAlpha = playerAlpha;
       const helmPower = ship.power.helm;
-      const flare = (rep?.evading && el < 1300 ? 1.8 : 1) * (0.6 + helmPower * 0.25);
-      // Engine plumes
+      const flare = (evade ? 1.8 : 1) * (0.6 + helmPower * 0.25);
       for (const yy of [46, 74]) {
         const [x, y] = project(po, [0, yy]);
         const len = 30 + flare * 26 + (reduced ? 0 : Math.sin(t * 20 + yy) * 4);
@@ -235,10 +275,19 @@ export default function ShipCutawayView({ combat, encounter, idleShip, shipName,
       }
       drawSlab(ctx, po, PLAYER_HULL, ['#2b3a52', '#1a2436', '#0d131e'], '#5b7aa6');
 
-      // Rooms
+      // Rooms: red on HULL_DAMAGED, cyan on newly powered.
       const polys: { room: ShipRoom; poly: Pt[] }[] = [];
-      const hitRoom = rep?.enemyShot?.result === 'hull' && el > 1050 && el < 2200 ? rep.enemyShot.room : null;
-      const prevPower = c && c.reports.length > 1 ? c.reports[c.reports.length - 2].power : null;
+      const hitRooms = new Set(
+        within(FX.roomHit, (e) => e.type === 'HULL_DAMAGED' && e.target === 'player').map((l) => (l.fx.event as { room?: RoomId }).room ?? 'hull'),
+      );
+      const powered = new Set<RoomId>();
+      for (const l of within(FX.powered, (e) => e.type === 'SYSTEMS_CHARGED')) {
+        if (l.fx.event.type === 'SYSTEMS_CHARGED') l.fx.event.newlyPoweredRooms.forEach((r) => powered.add(r));
+      }
+      const poweredFade = (room: RoomId) => {
+        const l = first(FX.powered, (e) => e.type === 'SYSTEMS_CHARGED' && e.newlyPoweredRooms.includes(room));
+        return l ? 1 - l.el / FX.powered : 0;
+      };
       (Object.keys(PLAYER_ROOMS) as ShipRoom[]).forEach((room) => {
         const def = PLAYER_ROOMS[room];
         const poly = rectPts(def.rect).map((p) => project(po, p));
@@ -246,15 +295,20 @@ export default function ShipCutawayView({ combat, encounter, idleShip, shipName,
         const lit = roomLevel(room, ship);
         pathOf(ctx, poly);
         const base = ROOM_COLORS[room];
+        const cyan = powered.has(room) ? poweredFade(room) : 0;
         ctx.fillStyle = `rgba(${base},${0.12 + 0.3 * lit})`;
         ctx.fill();
-        // Highlight: damaged (red) or newly powered (cyan).
-        const powered =
-          rep && prevPower && el < 1200 && (room === 'weapons' || room === 'shields' || room === 'helm')
-            ? rep.power[room] > prevPower[room]
-            : false;
-        ctx.lineWidth = hitRoom === room ? 2.5 : 1.2;
-        ctx.strokeStyle = hitRoom === room ? `rgba(248,113,113,${0.6 + 0.4 * Math.sin(now / 60)})` : powered ? 'rgba(103,232,249,0.95)' : `rgba(${base},0.55)`;
+        if (cyan > 0) {
+          ctx.fillStyle = `rgba(103,232,249,${0.22 * cyan})`;
+          ctx.fill();
+        }
+        const hit = hitRooms.has(room);
+        ctx.lineWidth = hit ? 2.5 : cyan > 0 ? 2 : 1.2;
+        ctx.strokeStyle = hit
+          ? `rgba(248,113,113,${reduced ? 0.9 : 0.6 + 0.4 * Math.sin(now / 60)})`
+          : cyan > 0
+            ? `rgba(103,232,249,${0.5 + 0.45 * cyan})`
+            : `rgba(${base},0.55)`;
         ctx.stroke();
         if (hoverRef.current?.room === room) {
           ctx.strokeStyle = 'rgba(255,255,255,0.8)';
@@ -270,9 +324,25 @@ export default function ShipCutawayView({ combat, encounter, idleShip, shipName,
       });
       roomPolys.current = polys;
 
-      // Hull damage cues
+      // Reactor pulse on POWER_ALLOCATED (amber when the allocation was trimmed).
+      const pa = first(FX.reactorPulse, (e) => e.type === 'POWER_ALLOCATED');
+      if (pa && pa.fx.event.type === 'POWER_ALLOCATED') {
+        const rc = centerOf(rectPts(PLAYER_ROOMS.reactor.rect).map((p) => project(po, p)));
+        const k = 1 - pa.el / FX.reactorPulse;
+        const trimmed = Boolean(pa.fx.event.trimmedFrom?.length);
+        const r = 14 + (reduced ? 6 : 18 * (1 - k));
+        const g = ctx.createRadialGradient(rc[0], rc[1], 0, rc[0], rc[1], r);
+        g.addColorStop(0, trimmed ? `rgba(251,191,36,${0.7 * k})` : `rgba(254,243,199,${0.6 * k})`);
+        g.addColorStop(1, 'rgba(245,158,11,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(rc[0], rc[1], r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Hull damage cues (continuous, from hull integrity)
       const hullPct = ship.hull / ship.maxHull;
-      if (hullPct < 0.5) {
+      if (hullPct < 0.5 && !reduced && playerAlpha > 0.5) {
         const n = hullPct < 0.25 ? 3 : 1;
         for (let i = 0; i < n; i++) {
           if (Math.random() < 0.08) {
@@ -282,16 +352,18 @@ export default function ShipCutawayView({ combat, encounter, idleShip, shipName,
         }
       }
 
-      // Player shield bubble
+      // Player shield bubble (opacity/radius from shield %, pulse on BOOST_SHIELD)
       const pCenter = project(po, [150, 60]);
-      drawShield(ctx, pCenter, 236, 100, ship.shield / Math.max(1, ship.maxShield), '103,232,249', t, rep && el < 900 && rep.shieldBoost > 0 ? 1 - el / 900 : 0);
+      const boost = first(FX.shieldBoost, (e) => e.type === 'ACTION_EXECUTED' && e.actor === 'player' && e.action === 'BOOST_SHIELD');
+      drawShield(ctx, pCenter, 236, 100, ship.shield / Math.max(1, ship.maxShield), '103,232,249', reduced ? 0 : t, boost ? 1 - boost.el / FX.shieldBoost : 0);
+      ctx.globalAlpha = 1;
 
       // ── Enemy ship ──
       if (c && enc && enemyAlive) {
-        const eShake = rep?.playerShot?.result === 'hull' && el > 450 && el < 750 ? Math.sin(el / 15) * 3 : 0;
+        const eHull = first(FX.shake, (e) => e.type === 'HULL_DAMAGED' && e.target === 'enemy');
+        const eShake = eHull && !reduced ? Math.sin(eHull.el / 15) * 3 : 0;
         const eoS: Pt = [eo[0] + eShake, eo[1]];
-        const fade = end?.status === 'victory' ? 1 - endT : 1;
-        ctx.globalAlpha = fade;
+        ctx.globalAlpha = enemyFade;
         // Enemy engines (rear is the right side)
         for (const yy of [40, 80]) {
           const [x, y] = project(eoS, [250, yy]);
@@ -307,13 +379,16 @@ export default function ShipCutawayView({ combat, encounter, idleShip, shipName,
           ctx.fill();
         }
         drawSlab(ctx, eoS, ENEMY_HULL, ['#4a2426', '#2e1618', '#170b0c'], '#b45353');
+        const zoneHits = new Set(
+          within(FX.roomHit, (e) => e.type === 'HULL_DAMAGED' && e.target === 'enemy').map((l) => ENEMY_ZONE[(l.fx.event as { room?: RoomId }).room ?? 'hull']),
+        );
         ENEMY_ROOMS.forEach((r, i) => {
           const poly = rectPts(r).map((p) => project(eoS, p));
           pathOf(ctx, poly);
-          ctx.fillStyle = `rgba(248,113,113,${0.1 + 0.08 * Math.sin(t * 3 + i)})`;
+          ctx.fillStyle = `rgba(248,113,113,${0.1 + (reduced ? 0.04 : 0.08 * Math.sin(t * 3 + i))})`;
           ctx.fill();
-          ctx.strokeStyle = 'rgba(248,113,113,0.4)';
-          ctx.lineWidth = 1;
+          ctx.strokeStyle = zoneHits.has(i) ? `rgba(253,186,116,${reduced ? 0.95 : 0.6 + 0.4 * Math.sin(now / 60)})` : 'rgba(248,113,113,0.4)';
+          ctx.lineWidth = zoneHits.has(i) ? 2.2 : 1;
           ctx.stroke();
         });
         // Enemy charge glow at the nose
@@ -327,15 +402,14 @@ export default function ShipCutawayView({ combat, encounter, idleShip, shipName,
         ctx.arc(nx, ny, 6 + ch * 12, 0, Math.PI * 2);
         ctx.fill();
         const eCenter = project(eoS, [125, 60]);
-        drawShield(ctx, eCenter, 205, 92, c.enemy.shield / Math.max(1, c.enemy.maxShield), '251,146,60', t, 0);
+        drawShield(ctx, eCenter, 205, 92, c.enemy.shield / Math.max(1, c.enemy.maxShield), '251,146,60', reduced ? 0 : t, 0);
         ctx.globalAlpha = 1;
-        // Labels and bars
         drawBars(ctx, [eCenter[0] - 90, 22], enc.name.toUpperCase(), c.enemy.hull, c.enemy.maxHull, c.enemy.shield, c.enemy.maxShield, '#f87171');
       } else if (!c && props.current.opsRun && now < props.current.opsRun.start + props.current.opsRun.duration + 900) {
         const ops = props.current.opsRun;
         const op = clamp01((now - ops.start) / ops.duration);
         const fadeOut = now > ops.start + ops.duration ? 1 - clamp01((now - ops.start - ops.duration) / 900) : 1;
-        const cargo = centerOf(rectPts(PLAYER_ROOMS.cargo.rect).map((pp) => project(po, pp)));
+        const cargo = centerOf(rectPts(PLAYER_ROOMS.hull.rect).map((pp) => project(po, pp)));
         ctx.globalAlpha = fadeOut;
         if (ops.kind === 'mining') {
           const active = Math.min(2, Math.floor(op * 3));
@@ -435,71 +509,104 @@ export default function ShipCutawayView({ combat, encounter, idleShip, shipName,
       }
       drawBars(ctx, [pCenter[0] - 90, 22], props.current.shipName.toUpperCase(), ship.hull, ship.maxHull, ship.shield, ship.maxShield, '#34d399');
 
-      // ── Bolts and impacts ──
-      if (rep && c && enc) {
+      // ── Bolts and impacts (one-shot, from cutaway effects) ──
+      if (c && enc) {
         const muzzle = project(po, [292, 60]);
         const eHit = project(eo, [120, 60]);
-        if (rep.playerShot && el < 700) {
-          const p = clamp01(el / 450);
-          const target: Pt = rep.playerShot.result === 'miss' ? [eHit[0] + 60, eHit[1] - 90] : eHit;
-          drawBolt(ctx, muzzle, target, p, '165,243,252');
-          const key = `p${rep.tick}`;
-          if (p >= 1 && !fired.has(key)) {
-            fired.add(key);
-            if (rep.playerShot.result === 'hull') spawnSparks(eHit[0], eHit[1], '#fdba74', 26, now);
-            if (rep.playerShot.result === 'shield') spawnSparks(eHit[0] - 60, eHit[1], '#fdba74', 8, now);
+        const eShieldEdge: Pt = [eHit[0] - 95, eHit[1]];
+
+        // Outgoing: player FIRE
+        for (const l of within(FX.bolt, (e) => e.type === 'ACTION_EXECUTED' && e.actor === 'player' && e.action === 'FIRE')) {
+          const ev = l.fx.event;
+          if (ev.type !== 'ACTION_EXECUTED') continue;
+          if (ev.wasted) {
+            // Not enough charge: a weak fizzle at the muzzle.
+            if (l.el < FX.fizzle) {
+              ctx.fillStyle = `rgba(148,163,184,${0.6 * (1 - l.el / FX.fizzle)})`;
+              ctx.beginPath();
+              ctx.arc(muzzle[0], muzzle[1], 4 + (reduced ? 0 : 8 * (l.el / FX.fizzle)), 0, Math.PI * 2);
+              ctx.fill();
+            }
+            continue;
           }
-          if (rep.playerShot.result === 'shield' && el > 450) drawRipple(ctx, [eHit[0] - 95, eHit[1]], clamp01((el - 450) / 250), '251,146,60');
+          const p = clamp01(l.el / EFFECT_TIMING.boltTravel);
+          const absorbedOnly = sameTick(l.fx.tick, (e) => e.type === 'SHIELD_RIPPLE' && e.target === 'enemy') && !sameTick(l.fx.tick, (e) => e.type === 'HULL_DAMAGED' && e.target === 'enemy');
+          const target: Pt = ev.dodged ? [eHit[0] + 60, eHit[1] - 90] : absorbedOnly ? eShieldEdge : eHit;
+          if (p < 1) drawBolt(ctx, muzzle, target, reduced ? 1 : p, '165,243,252', reduced ? 1 - p : 1);
+          if (l.el < FX.muzzle) {
+            ctx.fillStyle = 'rgba(224,242,254,0.8)';
+            ctx.beginPath();
+            ctx.arc(muzzle[0], muzzle[1], 10 * (1 - l.el / FX.muzzle), 0, Math.PI * 2);
+            ctx.fill();
+          }
         }
-        // Weapon recoil flash
-        if (rep.playerShot && el < 120) {
-          ctx.fillStyle = 'rgba(224,242,254,0.8)';
-          ctx.beginPath();
-          ctx.arc(muzzle[0], muzzle[1], 10 * (1 - el / 120), 0, Math.PI * 2);
-          ctx.fill();
+
+        // Impacts on the enemy
+        for (const l of within(FX.ripple, (e) => e.type === 'SHIELD_RIPPLE' && e.target === 'enemy')) {
+          if (once(l.fx.id)) spawnSparks(eShieldEdge[0] + 35, eShieldEdge[1], '#fdba74', 8, now);
+          drawRipple(ctx, eShieldEdge, clamp01(l.el / FX.ripple), '251,146,60', reduced);
         }
-        if (rep.enemyShot && el > 600 && el < 1400) {
-          const p = clamp01((el - 600) / 450);
+        for (const l of within(FX.roomHit, (e) => e.type === 'HULL_DAMAGED' && e.target === 'enemy')) {
+          const ev = l.fx.event;
+          if (ev.type !== 'HULL_DAMAGED') continue;
+          const zone = centerOf(rectPts(ENEMY_ROOMS[ENEMY_ZONE[ev.room ?? 'hull']]).map((p) => project(eo, p)));
+          if (once(l.fx.id)) spawnSparks(zone[0], zone[1], '#fdba74', 26, now);
+        }
+
+        // Incoming: enemy FIRE
+        for (const l of within(FX.bolt, (e) => e.type === 'ACTION_EXECUTED' && e.actor === 'enemy' && e.action === 'FIRE')) {
+          const ev = l.fx.event;
+          if (ev.type !== 'ACTION_EXECUTED') continue;
+          const p = clamp01(l.el / EFFECT_TIMING.boltTravel);
+          if (p >= 1) continue;
           const from = project(eo, [4, 60]);
-          const room = rep.enemyShot.room;
-          const roomCenter = room ? centerOf(rectPts(PLAYER_ROOMS[room].rect).map((pp) => project(po, pp))) : pCenter;
-          let target: Pt = roomCenter;
-          if (rep.enemyShot.result === 'shield') target = [pCenter[0] + 226, pCenter[1] - 10];
-          if (rep.enemyShot.result === 'evaded' || rep.enemyShot.result === 'miss') target = [pCenter[0] - 400, pCenter[1] + 120];
-          drawBolt(ctx, from, target, rep.enemyShot.result === 'evaded' || rep.enemyShot.result === 'miss' ? p * 1 : p, '252,165,165');
-          const key = `e${rep.tick}`;
-          if (p >= 1 && !fired.has(key)) {
-            fired.add(key);
-            if (rep.enemyShot.result === 'hull') spawnSparks(target[0], target[1], '#fca5a5', 30, now);
-            if (rep.enemyShot.result === 'shield') spawnSparks(target[0], target[1], '#a5f3fc', 8, now);
-          }
-          if (rep.enemyShot.result === 'shield' && el > 1050) drawRipple(ctx, target, clamp01((el - 1050) / 300), '103,232,249');
+          const hullHit = sameTick(l.fx.tick, (e) => e.type === 'HULL_DAMAGED' && e.target === 'player');
+          const room = hullHit?.type === 'HULL_DAMAGED' ? hullHit.room : undefined;
+          let target: Pt = room ? centerOf(rectPts(PLAYER_ROOMS[room].rect).map((pp) => project(po, pp))) : pCenter;
+          if (!hullHit) target = [pCenter[0] + 226, pCenter[1] - 10];
+          if (ev.dodged || ev.missed) target = [pCenter[0] - 400, pCenter[1] + 120];
+          drawBolt(ctx, from, target, reduced ? 1 : p, '252,165,165', reduced ? 1 - p : 1);
+        }
+
+        // Impacts on the player
+        for (const l of within(FX.ripple, (e) => e.type === 'SHIELD_RIPPLE' && e.target === 'player')) {
+          const at: Pt = [pCenter[0] + 226, pCenter[1] - 10];
+          if (once(l.fx.id)) spawnSparks(at[0], at[1], '#a5f3fc', 8, now);
+          drawRipple(ctx, at, clamp01(l.el / FX.ripple), '103,232,249', reduced);
+        }
+        for (const l of within(FX.roomHit, (e) => e.type === 'HULL_DAMAGED' && e.target === 'player')) {
+          const ev = l.fx.event;
+          if (ev.type !== 'HULL_DAMAGED') continue;
+          const at = centerOf(rectPts(PLAYER_ROOMS[ev.room ?? 'hull'].rect).map((pp) => project(po, pp)));
+          if (once(l.fx.id)) spawnSparks(at[0], at[1], '#fca5a5', 30, now);
         }
       }
 
       // Victory explosion
-      if (end?.status === 'victory' && now > end.start && endT < 1) {
+      if (victory && victory.el >= 0 && victory.el < FX.explosion) {
+        const endT = victory.el / FX.explosion;
         const ec = project(eo, [125, 60]);
-        if (!fired.has('boom' + end.start)) {
-          fired.add('boom' + end.start);
+        if (once(victory.fx.id)) {
           spawnSparks(ec[0], ec[1], '#fde68a', 80, now);
           spawnSparks(ec[0], ec[1], '#f97316', 60, now);
         }
-        const g = ctx.createRadialGradient(ec[0], ec[1], 0, ec[0], ec[1], 40 + endT * 160);
+        const g = ctx.createRadialGradient(ec[0], ec[1], 0, ec[0], ec[1], reduced ? 120 : 40 + endT * 160);
         g.addColorStop(0, `rgba(254,243,199,${0.9 * (1 - endT)})`);
         g.addColorStop(1, 'rgba(249,115,22,0)');
         ctx.fillStyle = g;
         ctx.fillRect(0, 0, W, H);
       }
-      // Warp streaks on retreat
-      if (end?.status === 'retreat' && now > end.start && endT < 1) {
+      // Warp streaks on emergency warp / break off
+      if (warpOut && warpOut.el >= 0 && warpOut.el < FX.warp) {
+        const endT = warpOut.el / FX.warp;
+        const sx = PLAYER_ORIGIN[0] + 300 + pdx;
         ctx.strokeStyle = `rgba(165,243,252,${0.6 * (1 - endT)})`;
         ctx.lineWidth = 1.5;
         for (let i = 0; i < 14; i++) {
           const y = 120 + i * 12;
           ctx.beginPath();
-          ctx.moveTo(po[0] + 300, y);
-          ctx.lineTo(po[0] + 300 + 200 * endT + 60, y);
+          ctx.moveTo(sx, y);
+          ctx.lineTo(sx + (reduced ? 120 : 200 * endT + 60), y);
           ctx.stroke();
         }
       }
@@ -515,8 +622,9 @@ export default function ShipCutawayView({ combat, encounter, idleShip, shipName,
       }
       ctx.globalAlpha = 1;
 
-      // Banner
-      if (c && (c.status === 'victory' || c.status === 'retreat') && end && now > end.start + 600) {
+      // Banner once the ending has played (or straight away if its effect was cleared)
+      const ending = c?.status === 'victory' ? victory : c?.status === 'emergency_warp' ? warpOut : null;
+      if (c && (c.status === 'victory' || c.status === 'emergency_warp') && (!ending || ending.el > 600)) {
         ctx.fillStyle = 'rgba(5,8,13,0.55)';
         ctx.fillRect(0, H / 2 - 26, W, 52);
         ctx.font = '700 22px ui-monospace, Menlo, monospace';
@@ -534,6 +642,7 @@ export default function ShipCutawayView({ combat, encounter, idleShip, shipName,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
 
   const onMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -566,7 +675,7 @@ const ROOM_COLORS: Record<ShipRoom, string> = {
   shields: '103,232,249',
   helm: '52,211,153',
   weapons: '248,113,113',
-  cargo: '148,163,184',
+  hull: '148,163,184',
 };
 
 function roomLevel(room: ShipRoom, s: ViewShip): number {
@@ -580,7 +689,7 @@ function roomLevel(room: ShipRoom, s: ViewShip): number {
       return s.power.helm / r + 0.2;
     case 'weapons':
       return s.charge / 100;
-    case 'cargo':
+    case 'hull':
       return s.hull / Math.max(1, s.maxHull);
   }
 }
@@ -595,7 +704,7 @@ function roomTooltip(room: ShipRoom, s: ViewShip): string {
       return `Helm / Thrusters · power ${s.power.helm} → higher dodge chance. EVADE adds more for one tick.`;
     case 'weapons':
       return `Weapon Bay · charge ${s.charge}%. Fires at 100%. Power ${s.power.weapons} → faster charge, more damage${s.dps ? ` · +${s.dps} DPS fitted` : ''}.`;
-    case 'cargo':
+    case 'hull':
       return `Cargo / Hull · integrity ${s.hull}/${s.maxHull} (${Math.round((s.hull / Math.max(1, s.maxHull)) * 100)}%).`;
   }
 }
@@ -744,7 +853,7 @@ function drawRoomDetail(ctx: CanvasRenderingContext2D, room: ShipRoom, cx: numbe
       ctx.fillStyle = i < s.power.helm ? '#34d399' : '#1e293b';
       ctx.fillRect(cx - 12 + (i % 6) * 4, cy + 4 + Math.floor(i / 6) * 4, 3, 3);
     }
-  } else if (room === 'cargo') {
+  } else if (room === 'hull') {
     const pct = s.hull / Math.max(1, s.maxHull);
     ctx.fillStyle = 'rgba(15,23,42,0.9)';
     ctx.fillRect(cx - 18, cy + 4, 36, 4);
@@ -780,23 +889,27 @@ function drawShield(ctx: CanvasRenderingContext2D, c: Pt, rx: number, ry: number
   ctx.setLineDash([]);
 }
 
-function drawRipple(ctx: CanvasRenderingContext2D, at: Pt, p: number, rgb: string) {
+function drawRipple(ctx: CanvasRenderingContext2D, at: Pt, p: number, rgb: string, reduced = false) {
   for (let i = 0; i < 3; i++) {
     const q = clamp01(p - i * 0.15);
     if (q <= 0) continue;
+    // Reduced motion: rings stay put and only fade.
+    const grow = reduced ? 0.6 : q;
     ctx.strokeStyle = `rgba(${rgb},${0.8 * (1 - q)})`;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.ellipse(at[0], at[1], 6 + q * 34, 10 + q * 54, 0, 0, Math.PI * 2);
+    ctx.ellipse(at[0], at[1], 6 + grow * 34 - (reduced ? i * 8 : 0), 10 + grow * 54 - (reduced ? i * 12 : 0), 0, 0, Math.PI * 2);
     ctx.stroke();
   }
 }
 
-function drawBolt(ctx: CanvasRenderingContext2D, from: Pt, to: Pt, p: number, rgb: string) {
+/** A travelling bolt. With reduced motion callers pass p = 1 and fade it out with `alpha` instead. */
+function drawBolt(ctx: CanvasRenderingContext2D, from: Pt, to: Pt, p: number, rgb: string, alpha = 1) {
   const head: Pt = [from[0] + (to[0] - from[0]) * p, from[1] + (to[1] - from[1]) * p];
-  const tailP = Math.max(0, p - 0.25);
+  const tailP = alpha < 1 ? 0 : Math.max(0, p - 0.25);
   const tail: Pt = [from[0] + (to[0] - from[0]) * tailP, from[1] + (to[1] - from[1]) * tailP];
   ctx.save();
+  ctx.globalAlpha *= alpha;
   ctx.shadowColor = `rgba(${rgb},0.9)`;
   ctx.shadowBlur = 14;
   ctx.strokeStyle = `rgba(${rgb},0.95)`;
