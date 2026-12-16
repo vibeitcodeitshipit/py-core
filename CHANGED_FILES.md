@@ -706,7 +706,8 @@ export function newlyPowered(prev: PowerAllocation, next: PowerAllocation): Room
 function enemyHitRoom(seed: number, tick: number): RoomId {
   let h = (seed ^ Math.imul(tick + 7, 0x85ebca6b)) >>> 0;
   h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
-  return ROOMS[(h ^ (h >>> 16)) % ROOMS.length];
+  // `^` gives a signed int32; `>>> 0` keeps the index non-negative.
+  return ROOMS[((h ^ (h >>> 16)) >>> 0) % ROOMS.length];
 }
 
 /** Emits SHIELD_RIPPLE and/or HULL_DAMAGED for a shot that connected. */
@@ -1055,6 +1056,8 @@ interface GameState extends PersistedState {
   combatSettled: boolean;
   /** Every event of the current fight, in order (not saved). */
   combatLogEvents: CombatEvent[];
+  /** Encounter the combat log belongs to, kept after the fight closes so the log keeps the enemy's name. */
+  combatLogEncounterId: string | null;
   /** One-shot cutaway animations waiting to play or playing (not saved). */
   cutawayEffects: CutawayEffect[];
 
@@ -1143,6 +1146,7 @@ export const useGameStore = create<GameState>()(
       combat: null,
       combatSettled: false,
       combatLogEvents: [],
+      combatLogEncounterId: null,
       cutawayEffects: [],
 
       setView: (view) => set({ view }),
@@ -1154,7 +1158,7 @@ export const useGameStore = create<GameState>()(
         const enc = getEncounter(encounterId);
         if (!enc) return;
         const { ship, ownedUpgrades } = get();
-        set({ combat: createCombat(enc, ship, ownedUpgrades), combatSettled: false, combatLogEvents: [], cutawayEffects: [] });
+        set({ combat: createCombat(enc, ship, ownedUpgrades), combatSettled: false, combatLogEvents: [], combatLogEncounterId: enc.id, cutawayEffects: [] });
       },
 
       setCombat: (combat) => set({ combat }),
@@ -1405,6 +1409,7 @@ export const useGameStore = create<GameState>()(
           combat: null,
           combatSettled: false,
           combatLogEvents: [],
+          combatLogEncounterId: null,
           cutawayEffects: [],
           successPulse: 0,
           upgradePulse: 0,
@@ -1639,8 +1644,10 @@ const SUB_TONE = { warn: 'text-warn/90', aura: 'text-aura', muted: 'text-slate-5
 function CombatLog() {
   const events = useGameStore((s) => s.combatLogEvents);
   const combat = useGameStore((s) => s.combat);
+  const logEncounterId = useGameStore((s) => s.combatLogEncounterId);
   const endRef = useRef<HTMLDivElement>(null);
-  const enemyName = getEncounter(combat?.encounterId ?? '')?.name ?? 'Enemy';
+  const enemyName = getEncounter(combat?.encounterId ?? logEncounterId ?? '')?.name ?? 'Enemy';
+  const warp = [...events].reverse().find((e) => e.type === 'EMERGENCY_WARP');
   const ended = [...events].reverse().find((e) => e.type === 'COMBAT_ENDED' && e.outcome !== 'error_paused');
 
   useEffect(() => {
@@ -1656,7 +1663,7 @@ function CombatLog() {
             {ended.outcome === 'victory'
               ? `Victory · +${ended.iskReward ?? 0} ISK +${ended.xpReward ?? 0} XP`
               : ended.outcome === 'emergency_warp'
-                ? 'Emergency warp · hull patched to 50%'
+                ? `Emergency warp · hull patched to ${warp?.type === 'EMERGENCY_WARP' ? warp.restoredHull : '50%'}`
                 : 'Broke off'}
           </span>
         )}

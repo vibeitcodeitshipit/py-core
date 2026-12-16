@@ -99,6 +99,8 @@ interface GameState extends PersistedState {
   combatSettled: boolean;
   /** Every event of the current fight, in order (not saved). */
   combatLogEvents: CombatEvent[];
+  /** Encounter the combat log belongs to, kept after the fight closes so the log keeps the enemy's name. */
+  combatLogEncounterId: string | null;
   /** One-shot cutaway animations waiting to play or playing (not saved). */
   cutawayEffects: CutawayEffect[];
 
@@ -187,6 +189,7 @@ export const useGameStore = create<GameState>()(
       combat: null,
       combatSettled: false,
       combatLogEvents: [],
+      combatLogEncounterId: null,
       cutawayEffects: [],
 
       setView: (view) => set({ view }),
@@ -198,7 +201,7 @@ export const useGameStore = create<GameState>()(
         const enc = getEncounter(encounterId);
         if (!enc) return;
         const { ship, ownedUpgrades } = get();
-        set({ combat: createCombat(enc, ship, ownedUpgrades), combatSettled: false, combatLogEvents: [], cutawayEffects: [] });
+        set({ combat: createCombat(enc, ship, ownedUpgrades), combatSettled: false, combatLogEvents: [], combatLogEncounterId: enc.id, cutawayEffects: [] });
       },
 
       setCombat: (combat) => set({ combat }),
@@ -449,6 +452,7 @@ export const useGameStore = create<GameState>()(
           combat: null,
           combatSettled: false,
           combatLogEvents: [],
+          combatLogEncounterId: null,
           cutawayEffects: [],
           successPulse: 0,
           upgradePulse: 0,

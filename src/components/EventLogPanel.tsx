@@ -176,8 +176,10 @@ const SUB_TONE = { warn: 'text-warn/90', aura: 'text-aura', muted: 'text-slate-5
 function CombatLog() {
   const events = useGameStore((s) => s.combatLogEvents);
   const combat = useGameStore((s) => s.combat);
+  const logEncounterId = useGameStore((s) => s.combatLogEncounterId);
   const endRef = useRef<HTMLDivElement>(null);
-  const enemyName = getEncounter(combat?.encounterId ?? '')?.name ?? 'Enemy';
+  const enemyName = getEncounter(combat?.encounterId ?? logEncounterId ?? '')?.name ?? 'Enemy';
+  const warp = [...events].reverse().find((e) => e.type === 'EMERGENCY_WARP');
   const ended = [...events].reverse().find((e) => e.type === 'COMBAT_ENDED' && e.outcome !== 'error_paused');
 
   useEffect(() => {
@@ -193,7 +195,7 @@ function CombatLog() {
             {ended.outcome === 'victory'
               ? `Victory · +${ended.iskReward ?? 0} ISK +${ended.xpReward ?? 0} XP`
               : ended.outcome === 'emergency_warp'
-                ? 'Emergency warp · hull patched to 50%'
+                ? `Emergency warp · hull patched to ${warp?.type === 'EMERGENCY_WARP' ? warp.restoredHull : '50%'}`
                 : 'Broke off'}
           </span>
         )}

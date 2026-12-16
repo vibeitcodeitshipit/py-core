@@ -231,7 +231,8 @@ export function newlyPowered(prev: PowerAllocation, next: PowerAllocation): Room
 function enemyHitRoom(seed: number, tick: number): RoomId {
   let h = (seed ^ Math.imul(tick + 7, 0x85ebca6b)) >>> 0;
   h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
-  return ROOMS[(h ^ (h >>> 16)) % ROOMS.length];
+  // `^` gives a signed int32; `>>> 0` keeps the index non-negative.
+  return ROOMS[((h ^ (h >>> 16)) >>> 0) % ROOMS.length];
 }
 
 /** Emits SHIELD_RIPPLE and/or HULL_DAMAGED for a shot that connected. */
