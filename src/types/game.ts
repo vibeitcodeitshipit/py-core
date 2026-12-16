@@ -1,3 +1,5 @@
+import type { PowerAllocation, RoomId } from './combat';
+
 // Core game types for NEW EDEN // PY-CORE
 
 export interface ShipState {
@@ -224,13 +226,9 @@ export type PythonStatus = 'idle' | 'loading' | 'ready' | 'failed';
 // ───────────────────────── Tactical combat ─────────────────────────
 
 export type CombatAction = 'FIRE' | 'BOOST_SHIELD' | 'EVADE';
-export type ShipRoom = 'reactor' | 'shields' | 'helm' | 'weapons' | 'cargo';
-
-export interface PowerAllocation {
-  weapons: number;
-  shields: number;
-  helm: number;
-}
+/** Rooms on the ship. Kept as an alias of RoomId from types/combat. */
+export type ShipRoom = RoomId;
+export type { PowerAllocation };
 
 export interface EncounterDef {
   id: string;
@@ -268,22 +266,7 @@ export interface PlayerCombatStats extends CombatantState {
   navOnline: boolean;
 }
 
-/** What happened in one tick, for the log and for the cutaway animations. */
-export interface TickReport {
-  tick: number;
-  power: PowerAllocation;
-  action: CombatAction | 'HOLD';
-  /** One-line breakdown, e.g. "Tick 04: Power [W:2 S:2 H:1] | Action: FIRE -> Hit enemy shields for 24 dmg | Enemy fired -> Evaded!" */
-  summary: string;
-  /** Extra notes (power trimmed, invalid action, etc.). */
-  notes: string[];
-  playerShot: null | { result: 'miss' | 'shield' | 'hull'; damage: number };
-  enemyShot: null | { result: 'evaded' | 'miss' | 'shield' | 'hull'; damage: number; room: ShipRoom | null };
-  shieldBoost: number;
-  evading: boolean;
-}
-
-export type CombatStatus = 'ready' | 'active' | 'victory' | 'retreat';
+export type CombatStatus = 'ready' | 'active' | 'victory' | 'emergency_warp';
 
 export interface CombatState {
   encounterId: string;
@@ -292,8 +275,8 @@ export interface CombatState {
   seed: number;
   player: PlayerCombatStats;
   enemy: CombatantState;
+  /** Power the ship ran on the last resolved tick (all 0 before the first tick). */
   power: PowerAllocation;
-  reports: TickReport[];
   /** Set when the player's code failed on the last attempted tick (tick did not advance). */
   codeError: { title: string; lines: string[] } | null;
 }
