@@ -915,34 +915,42 @@ export async function stepCombatTick(state: CombatState, runner: CombatRunner, r
 
 /** Quick check used by "Apply code": both functions exist and return sensible values. */
 export async function testCombatCode(code: string, s: CombatState, enc: EncounterDef): Promise<{ ok: boolean; lines: string[] }> {
-  const ev = evasionFor(s.player, s.power.helm);
-  const r = await runPython(code, [], [
-    { id: 'power', fn: 'allocate_power', args: [s.player.reactor, shipStatus(s, ev)] },
-    { id: 'action', fn: 'select_action', args: [shipStatus(s, ev), enemyStatus(s, enc)] },
-  ]);
-  if (!r.ok && r.error) {
-    const ex = explainPythonError(r.error);
+  // Same order as a real tick: allocate_power, apply that power, then select_action sees the powered ship.
+  const r1 = await runPython(code, [], [{ id: 'power', fn: 'allocate_power', args: [s.player.reactor, shipStatus(s, evasionFor(s.player, s.power.helm))] }]);
+  if (!r1.ok && r1.error) {
+    const ex = explainPythonError(r1.error);
     return { ok: false, lines: [ex.title, ...ex.lines] };
   }
   const lines: string[] = [];
   let ok = true;
-  const p1 = callProblem('allocate_power', r.calls.power);
+  let powered = s;
+  const p1 = callProblem('allocate_power', r1.calls.power);
   if (p1) {
     ok = false;
     lines.push(`✗ ${p1}`);
-  } else if (r.calls.power.status === 'ok') {
-    const { power, notes, error } = sanitizePower(r.calls.power.result.value, s.player.reactor);
+  } else if (r1.calls.power.status === 'ok') {
+    const { power, notes, error } = sanitizePower(r1.calls.power.result.value, s.player.reactor);
     if (error) {
       ok = false;
       lines.push(`✗ ${error}`);
-    } else lines.push(`✓ allocate_power -> W:${power.weapons} S:${power.shields} H:${power.helm}`, ...notes.map((n) => `  ${n}`));
+    } else {
+      powered = applyPower(s, power);
+      lines.push(`✓ allocate_power -> W:${power.weapons} S:${power.shields} H:${power.helm}`, ...notes.map((n) => `  ${n}`));
+    }
   }
-  const p2 = callProblem('select_action', r.calls.action);
+  const r2 = await runPython(code, [], [
+    { id: 'action', fn: 'select_action', args: [shipStatus(powered, evasionFor(powered.player, powered.power.helm)), enemyStatus(powered, enc)] },
+  ]);
+  if (!r2.ok && r2.error) {
+    const ex = explainPythonError(r2.error);
+    return { ok: false, lines: [...lines, ex.title, ...ex.lines] };
+  }
+  const p2 = callProblem('select_action', r2.calls.action);
   if (p2) {
     ok = false;
     lines.push(`✗ ${p2}`);
-  } else if (r.calls.action.status === 'ok') {
-    const { action, note } = parseAction(r.calls.action.result.value);
+  } else if (r2.calls.action.status === 'ok') {
+    const { action, note } = parseAction(r2.calls.action.result.value);
     if (note) {
       ok = false;
       lines.push(`✗ ${note}`);
